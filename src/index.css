@@ -1,7 +1,6 @@
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
-@import "leaflet/dist/leaflet.css";
 
 /* Design Theme Variables */
 :root {
@@ -64,37 +63,3 @@ body {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--text-dim); }
-
-/* Leaflet Map overrides - ensures tiles never get clipped by Tailwind img reset */
-.leaflet-container {
-  background: var(--map-bg) !important;
-  font-family: var(--font-sans) !important;
-  width: 100% !important;
-  height: 100% !important;
-}
-.leaflet-container img,
-.leaflet-container .leaflet-tile {
-  max-width: none !important;
-  max-height: none !important;
-}
-.leaflet-popup-content { margin: 0 !important; }
-
-/* Custom Tooltip Styling */
-.custom-map-tooltip {
-  background-color: var(--panel) !important;
-  color: var(--text-main) !important;
-  border: 1px solid var(--border) !important;
-  border-radius: 8px !important;
-  padding: 8px 10px !important;
-  box-shadow: 0 8px 25px rgba(0, 0, 0, 0.25) !important;
-  font-family: var(--font-sans) !important;
-  transition: opacity 0.25s ease, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1) !important;
-  transform: translateY(4px);
-}
-.custom-map-tooltip.leaflet-tooltip-fade {
-  transform: translateY(0);
-}
-.custom-map-tooltip.leaflet-tooltip-top:before { border-top-color: var(--border) !important; }
-.custom-map-tooltip.leaflet-tooltip-bottom:before { border-bottom-color: var(--border) !important; }
-.custom-map-tooltip.leaflet-tooltip-left:before { border-left-color: var(--border) !important; }
-.custom-map-tooltip.leaflet-tooltip-right:before { border-right-color: var(--border) !important; }

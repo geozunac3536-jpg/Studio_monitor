@@ -31,60 +31,33 @@ import {
   Plus,
   Minus,
   RotateCcw,
-  Gauge
+  Gauge,
+  Database,
+  Radio,
+  Crosshair,
+  Lock,
+  Phone,
+  Languages
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import L from 'leaflet';
-import 'leaflet.markercluster';
-import 'leaflet.markercluster/dist/MarkerCluster.css';
-import 'leaflet.markercluster/dist/MarkerCluster.Default.css';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
-
-/**
- * CONFIGURACIÓN GLOBAL - Feeds GeoJSON en vivo del USGS (Servicio Geológico de EE. UU.)
- */
-const USGS_DAY_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson";
-const USGS_WEEK_25_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson";
-
-// --- Tipos y Estructuras ---
-
-interface EventoHistorico {
-  id?: string;
-  timestamp: string;
-  magnitud: number;
-  profundidad: number;
-  titulo?: string;
-  url?: string;
-}
-
-interface Region {
-  id?: string;
-  nombre: string;
-  estado: 'Normal' | 'En Observación' | 'Crítico';
-  score_tcds: number; // 1-10
-  mag_max: number;
-  profundidad_media_km: number;
-  n_eventos: number;
-  lat?: number;
-  lng?: number;
-  historial?: EventoHistorico[];
-}
-
-interface TectonicData {
-  estado_global: string;
-  timestamp_utc: string;
-  fuente?: string;
-  metricas: {
-    vft: number; // 0-1
-    b_value: number; // Health metric
-  };
-  mapa_global: Region[];
-}
+import { Globe3D, Globe3DHandle, ProspectiveQuadrantMarker } from './Globe3D';
+import {
+  DataSourceMode,
+  OmniLang,
+  OMNI_LABELS,
+  OMNIKERNEL_CONFIG,
+  Region,
+  TectonicData,
+  Serie7dPoint,
+  fetchOmniKernelLive,
+  fetchOmniKernelFirebase
+} from './omnikernel';
 
 // --- Componentes de Apoyo ---
 
-const StatusBadge = ({ status }: { status: string }) => {
+const StatusBadge = ({ status, muted = false }: { status: string; muted?: boolean }) => {
   let colorVar = '--accent-green';
   let pulseClass = 'pulse-green';
 
@@ -94,6 +67,22 @@ const StatusBadge = ({ status }: { status: string }) => {
   } else if (status === 'Crítico' || status === 'Nucleación' || status === 'CRÍTICO') {
     colorVar = '--accent-red';
     pulseClass = 'pulse-red';
+  }
+
+  if (muted) {
+    return (
+      <div
+        className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md text-xs font-medium tracking-wide whitespace-nowrap shrink-0 opacity-65"
+        style={{
+          background: 'color-mix(in srgb, var(--text-dim) 10%, transparent)',
+          color: 'var(--text-dim)',
+          border: '1px solid color-mix(in srgb, var(--text-dim) 28%, transparent)'
+        }}
+      >
+        <span className="w-2 h-2 rounded-full bg-[var(--text-dim)]/60 shrink-0" />
+        <span>{status} · Pasado (&gt;24h)</span>
+      </div>
+    );
   }
 
   return (
@@ -181,170 +170,89 @@ const SeismicWaveform = ({ zone }: { zone: Region }) => {
   );
 };
 
-// --- Transformador de GeoJSON USGS a esquema GeoSigma ---
-const extractRegionName = (place: string | null | undefined): string => {
-  if (!place) return 'Zona Oceánica Remota';
-  const parts = place.split(/\s+of\s+/i);
-  const rawName = parts.length > 1 ? parts[parts.length - 1] : place;
-  return rawName.trim() || place.trim();
-};
+// --- Gráfica SVG: Serie 7 Días (VFT & b-value) ---
+const Serie7dChart = ({ serie }: { serie: Serie7dPoint[] }) => {
+  if (!serie || serie.length === 0) return null;
+  const w = 420;
+  const h = 150;
+  const padL = 32;
+  const padR = 32;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
 
-const transformUsgsToTectonicData = (features: any[], generatedAtMs?: number): TectonicData => {
-  const byRegion = new Map<
-    string,
-    {
-      nombre: string;
-      eventos: EventoHistorico[];
-      lat: number;
-      lng: number;
-      magMax: number;
-      depthSum: number;
-      maxSig: number;
-      hasTsunami: boolean;
-      alertLevel: string | null;
-      latestTime: number;
-    }
-  >();
+  const xAt = (idx: number) =>
+    serie.length === 1 ? padL + plotW / 2 : padL + (idx / (serie.length - 1)) * plotW;
+  const yVft = (v: number) => padT + (1 - Math.min(1, Math.max(0, v))) * plotH;
+  const yBval = (b: number) => padT + (1 - Math.min(2.0, Math.max(0, b)) / 2.0) * plotH;
 
-  const m25PlusMags: number[] = [];
-  let totalEnergy = 0;
+  const vftPoints = serie.map((s, i) => `${xAt(i).toFixed(1)},${yVft(s.vft).toFixed(1)}`).join(' ');
+  const bPoints = serie.map((s, i) => `${xAt(i).toFixed(1)},${yBval(s.b).toFixed(1)}`).join(' ');
+  const vftArea = `${xAt(0).toFixed(1)},${padT + plotH} ${vftPoints} ${xAt(serie.length - 1).toFixed(1)},${padT + plotH}`;
 
-  features.forEach((f) => {
-    const props = f?.properties || {};
-    const coords = f?.geometry?.coordinates;
-    if (!Array.isArray(coords) || coords.length < 2) return;
+  const yWatch = yVft(OMNIKERNEL_CONFIG.VFT_WATCH);
+  const yAlert = yVft(OMNIKERNEL_CONFIG.VFT_ALERTA);
 
-    const lng = Number(coords[0]);
-    const lat = Number(coords[1]);
-    const depth = Math.max(0, Number(coords[2] ?? 10));
-    const mag = Number(props.mag ?? 0);
-    const timeMs = Number(props.time ?? Date.now());
+  return (
+    <div className="w-full bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-2.5">
+      <div className="flex items-center justify-between text-[11px] mb-1.5">
+        <span className="font-semibold text-[var(--text-main)]">Evolución 7 días — VFT &amp; b-value</span>
+        <div className="flex items-center gap-3 text-[10px] font-mono">
+          <span className="flex items-center gap-1 text-[var(--accent-green)]">
+            <span className="w-2.5 h-0.5 bg-[var(--accent-green)] inline-block" /> VFT
+          </span>
+          <span className="flex items-center gap-1 text-blue-500">
+            <span className="w-2.5 h-0.5 bg-blue-500 inline-block" /> b-value
+          </span>
+        </div>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[145px] overflow-visible">
+        <rect
+          x={padL}
+          y={padT}
+          width={plotW}
+          height={Math.max(0, yAlert - padT)}
+          fill="rgba(239,68,68,0.08)"
+        />
+        <rect
+          x={padL}
+          y={yAlert}
+          width={plotW}
+          height={Math.max(0, yWatch - yAlert)}
+          fill="rgba(245,158,11,0.07)"
+        />
+        <line x1={padL} y1={yAlert} x2={padL + plotW} y2={yAlert} stroke="#ef4444" strokeDasharray="3 3" strokeOpacity="0.55" strokeWidth="1" />
+        <line x1={padL} y1={yWatch} x2={padL + plotW} y2={yWatch} stroke="#f59e0b" strokeDasharray="3 3" strokeOpacity="0.45" strokeWidth="1" />
 
-    if (Number.isNaN(lat) || Number.isNaN(lng) || Number.isNaN(mag)) return;
+        <polygon points={vftArea} fill="rgba(16,185,129,0.12)" />
+        <polyline fill="none" stroke="#10b981" strokeWidth="2" points={vftPoints} />
+        <polyline fill="none" stroke="#3b82f6" strokeWidth="1.6" strokeDasharray="4 3" points={bPoints} />
 
-    if (mag >= 2.5) {
-      m25PlusMags.push(mag);
-    }
-    totalEnergy += Math.pow(10, 1.5 * Math.max(0, mag));
+        {serie.map((s, i) => (
+          <g key={s.date || i}>
+            <circle cx={xAt(i)} cy={yVft(s.vft)} r="3" fill="#10b981" />
+            <circle cx={xAt(i)} cy={yBval(s.b)} r="2.5" fill="#3b82f6" />
+            <text
+              x={xAt(i)}
+              y={h - 5}
+              textAnchor="middle"
+              className="fill-[var(--text-dim)] text-[9px] font-mono"
+            >
+              {s.date.slice(5)}
+            </text>
+          </g>
+        ))}
 
-    const regionName = extractRegionName(props.place);
-    const evento: EventoHistorico = {
-      id: f.id,
-      timestamp: new Date(timeMs).toISOString(),
-      magnitud: Number(mag.toFixed(1)),
-      profundidad: Number(depth.toFixed(1)),
-      titulo: props.title,
-      url: props.url
-    };
-
-    const existing = byRegion.get(regionName);
-    if (!existing) {
-      byRegion.set(regionName, {
-        nombre: regionName,
-        eventos: [evento],
-        lat,
-        lng,
-        magMax: mag,
-        depthSum: depth,
-        maxSig: Number(props.sig ?? 0),
-        hasTsunami: Number(props.tsunami ?? 0) === 1,
-        alertLevel: props.alert || null,
-        latestTime: timeMs
-      });
-    } else {
-      existing.eventos.push(evento);
-      existing.depthSum += depth;
-      existing.maxSig = Math.max(existing.maxSig, Number(props.sig ?? 0));
-      existing.hasTsunami = existing.hasTsunami || Number(props.tsunami ?? 0) === 1;
-      if (props.alert === 'red' || (props.alert === 'orange' && existing.alertLevel !== 'red')) {
-        existing.alertLevel = props.alert;
-      } else if (!existing.alertLevel && props.alert) {
-        existing.alertLevel = props.alert;
-      }
-      // Ubicar marcador en el sismo de mayor magnitud de la región
-      if (mag > existing.magMax || (mag === existing.magMax && timeMs > existing.latestTime)) {
-        existing.magMax = mag;
-        existing.lat = lat;
-        existing.lng = lng;
-        existing.latestTime = timeMs;
-      }
-    }
-  });
-
-  const regions: Region[] = Array.from(byRegion.values()).map((r) => {
-    const nEventos = r.eventos.length;
-    const avgDepth = Number((r.depthSum / nEventos).toFixed(1));
-    const sortedHist = r.eventos
-      .slice()
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
-    // Cálculo de score TCDS (1 - 10) basado en magnitud, profundidad superficial, frecuencia y alerta PAGER
-    const shallowBonus = avgDepth < 15 && r.magMax >= 4.5 ? 1.2 : avgDepth < 35 ? 0.5 : 0;
-    const swarmBonus = Math.min(1.5, Math.log10(nEventos + 1) * 0.9);
-    const tsunamiBonus = r.hasTsunami ? 1.5 : 0;
-    const rawScore = r.magMax * 1.15 + shallowBonus + swarmBonus + tsunamiBonus;
-    const scoreTcds = Number(Math.min(10, Math.max(1, rawScore)).toFixed(1));
-
-    let estado: 'Normal' | 'En Observación' | 'Crítico' = 'Normal';
-    if (
-      r.magMax >= 6.0 ||
-      scoreTcds >= 8.0 ||
-      r.alertLevel === 'red' ||
-      r.alertLevel === 'orange' ||
-      r.hasTsunami ||
-      (r.magMax >= 5.0 && avgDepth < 10)
-    ) {
-      estado = 'Crítico';
-    } else if (r.magMax >= 4.5 || scoreTcds >= 5.5 || r.alertLevel === 'yellow' || nEventos >= 10) {
-      estado = 'En Observación';
-    }
-
-    return {
-      nombre: r.nombre,
-      estado,
-      score_tcds: scoreTcds,
-      mag_max: Number(r.magMax.toFixed(1)),
-      profundidad_media_km: avgDepth,
-      n_eventos: nEventos,
-      lat: r.lat,
-      lng: r.lng,
-      historial: sortedHist
-    };
-  });
-
-  // Ordenar por score para que los más relevantes aparezcan arriba en tablas y feed
-  regions.sort((a, b) => a.score_tcds - b.score_tcds);
-
-  // b-value de Gutenberg-Richter (Aki-Utsu MLE) sobre eventos M >= 2.5
-  let bValue = 1.0;
-  if (m25PlusMags.length >= 5) {
-    const mc = 2.5;
-    const meanMag = m25PlusMags.reduce((acc, m) => acc + m, 0) / m25PlusMags.length;
-    const denom = Math.max(0.25, meanMag - (mc - 0.05));
-    bValue = Number(Math.min(1.6, Math.max(0.45, Math.LOG10E / denom)).toFixed(2));
-  }
-
-  // Tensión Tectónica Global (vft 0 - 1) derivada de energía liberada y proporción de zonas activas
-  const criticalCount = regions.filter((z) => z.estado === 'Crítico').length;
-  const watchCount = regions.filter((z) => z.estado === 'En Observación').length;
-  const logEnergy = totalEnergy > 0 ? Math.log10(totalEnergy) : 5;
-  const energyFactor = Math.min(0.65, Math.max(0.1, (logEnergy - 5) / 10));
-  const stressFactor = Math.min(0.35, criticalCount * 0.08 + watchCount * 0.02);
-  const vft = Number(Math.min(0.99, Math.max(0.08, energyFactor + stressFactor)).toFixed(2));
-
-  const estadoGlobal =
-    criticalCount > 0 ? 'CRÍTICO' : watchCount > 0 ? 'EN OBSERVACIÓN' : 'OPERACIONAL';
-
-  return {
-    estado_global: estadoGlobal,
-    timestamp_utc: new Date(generatedAtMs || Date.now()).toISOString(),
-    fuente: 'USGS Live (earthquake.usgs.gov)',
-    metricas: {
-      vft,
-      b_value: bValue
-    },
-    mapa_global: regions
-  };
+        <text x={4} y={yVft(1) + 4} className="fill-[var(--text-dim)] text-[9px] font-mono">1.0</text>
+        <text x={4} y={yVft(0.5) + 3} className="fill-[var(--text-dim)] text-[9px] font-mono">0.5</text>
+        <text x={4} y={yVft(0) + 2} className="fill-[var(--text-dim)] text-[9px] font-mono">0.0</text>
+        <text x={w - 24} y={yBval(2.0) + 4} className="fill-blue-500 text-[9px] font-mono">2.0</text>
+        <text x={w - 24} y={yBval(1.0) + 3} className="fill-blue-500 text-[9px] font-mono">1.0</text>
+        <text x={w - 24} y={yBval(0) + 2} className="fill-blue-500 text-[9px] font-mono">0.0</text>
+      </svg>
+    </div>
+  );
 };
 
 // --- Aplicación Principal ---
@@ -356,16 +264,23 @@ export default function App() {
   const [isDark, setIsDark] = useState(false); // Modo claro predeterminado
   const [selectedZone, setSelectedZone] = useState<Region | null>(null);
   const [isPlayingAlarm, setIsPlayingAlarm] = useState(false);
+  const [isSosHolding, setIsSosHolding] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [userLoc, setUserLoc] = useState<[number, number] | null>(null);
   const [reportMeta, setReportMeta] = useState<{ type: 'critical' | 'info'; visible: boolean } | null>(null);
 
-  // --- Estado de Pestañas / Pantallas Desplegables (Map-First) ---
-  const [isRadarOpen, setIsRadarOpen] = useState(true);
+  // --- Integración OmniKernel Unified (Fuente Dual + Idioma) ---
+  const [sourceMode, setSourceMode] = useState<DataSourceMode>('live');
+  const [omniLang, setOmniLang] = useState<OmniLang>('es');
+  const tOmni = OMNI_LABELS[omniLang];
+
+  // --- Estado de Pestañas / Pantallas Desplegables (Ocultas por defecto) ---
+  const [isRadarOpen, setIsRadarOpen] = useState(false);
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [isMetricsOpen, setIsMetricsOpen] = useState(false);
+  const [metricsTab, setMetricsTab] = useState<'tcds' | 'eveto' | 'serie7d' | 'focal' | 'forensic'>('tcds');
   const [isTableOpen, setIsTableOpen] = useState(false);
-  const [isProspectiveOpen, setIsProspectiveOpen] = useState(true);
+  const [isProspectiveOpen, setIsProspectiveOpen] = useState(false);
   const [prospectiveTab, setProspectiveTab] = useState<'critical' | 'all' | 'log'>('critical');
 
   // --- Registro Matemático Prospectivo (Observacional, NO interviene en alarmas) ---
@@ -464,6 +379,14 @@ export default function App() {
     return 'Estable';
   };
 
+  const isZoneInTemporalWindow = (zone: Region, windowHours = 24): boolean => {
+    const latestIso = zone.latest_timestamp_utc || zone.historial?.[0]?.timestamp;
+    if (!latestIso) return true;
+    const ms = new Date(latestIso).getTime();
+    if (Number.isNaN(ms)) return true;
+    return (Date.now() - ms) / 3600000 <= windowHours;
+  };
+
   const evaluateProspectiveRisk = (zone: Region) => {
     const isMag6Plus = zone.mag_max >= 6.0;
     const isCriticalThreshold =
@@ -506,9 +429,92 @@ export default function App() {
       isMag6Plus,
       energyJoules,
       ratePerHour,
+      inWindow: isZoneInTemporalWindow(zone, 24),
       ventana: getETAString(zone.score_tcds)
     };
   };
+
+  // Marcadores prospectivos por cuadrante (5°x5°) en tonos LED azul
+  const prospectiveQuadrants = useMemo<ProspectiveQuadrantMarker[]>(() => {
+    const byQuad = new Map<string, ProspectiveQuadrantMarker>();
+    const nowMs = Date.now();
+    const formatQuadLabel = (lat: number, lon: number) =>
+      `${Math.abs(lat)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lon)}°${lon >= 0 ? 'E' : 'W'}`;
+
+    filteredData.forEach((zone) => {
+      if (
+        zone.lat === undefined ||
+        zone.lng === undefined ||
+        Number.isNaN(zone.lat) ||
+        Number.isNaN(zone.lng)
+      ) {
+        return;
+      }
+      const qlat = Math.round(zone.lat / 5) * 5;
+      const qlng = Math.round(zone.lng / 5) * 5;
+      const key = `${qlat},${qlng}`;
+      const info = evaluateProspectiveRisk(zone);
+      const existing = byQuad.get(key);
+
+      if (!existing || info.tier > existing.tier || zone.mag_max > existing.mag_max) {
+        byQuad.set(key, {
+          id: `Q_${key}`,
+          lat: qlat,
+          lng: qlng,
+          quadrantLabel: formatQuadLabel(qlat, qlng),
+          nombre: zone.nombre,
+          mag_max: zone.mag_max,
+          score_tcds: zone.score_tcds,
+          psi: zone.psi,
+          tier: info.tier,
+          riskLevel: info.riskLevel,
+          ventana: info.ventana,
+          inWindow: existing ? existing.inWindow || info.inWindow : info.inWindow,
+          sourceZone: zone
+        });
+      }
+    });
+
+    (data?.omnikernel?.top_zonas_tcds || []).forEach((tz) => {
+      if (tz.lat === undefined || tz.lon === undefined) return;
+      const qlat = Math.round(tz.lat / 5) * 5;
+      const qlng = Math.round(tz.lon / 5) * 5;
+      const key = `${qlat},${qlng}`;
+      if (byQuad.has(key)) return;
+
+      let inWindow = true;
+      if (tz.latest_timestamp_utc) {
+        const ms = new Date(tz.latest_timestamp_utc).getTime();
+        if (!Number.isNaN(ms)) inWindow = (nowMs - ms) / 3600000 <= 24;
+      }
+      const tier: 1 | 2 | 3 | 4 =
+        tz.mag >= 6.0 ? 4 : tz.score >= 8.0 || tz.state === 'NUCLEACIÓN' ? 3 : tz.score >= 5.5 || tz.state === 'DISIPACIÓN' ? 2 : 1;
+
+      byQuad.set(key, {
+        id: `Q_${key}`,
+        lat: qlat,
+        lng: qlng,
+        quadrantLabel: formatQuadLabel(qlat, qlng),
+        nombre: tz.name,
+        mag_max: tz.mag,
+        score_tcds: tz.score,
+        psi: tz.psi,
+        tier,
+        riskLevel:
+          tier === 4
+            ? 'Nivel IV · Crítico Mayor (≥ 6.0 Mw)'
+            : tier === 3
+            ? 'Nivel III · Umbral Crítico'
+            : tier === 2
+            ? 'Nivel II · Observación Activa'
+            : 'Nivel I · Basal',
+        ventana: getETAString(tz.score),
+        inWindow
+      });
+    });
+
+    return Array.from(byQuad.values());
+  }, [filteredData, data]);
 
   const formatEnergy = (joules: number) => {
     if (joules >= 1e15) return `${(joules / 1e15).toFixed(2)} PJ`;
@@ -584,11 +590,8 @@ export default function App() {
     }
   }, [data]);
 
-  const mapContainerRef = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const markersRef = useRef<L.MarkerClusterGroup | null>(null);
-  const userMarkerRef = useRef<L.LayerGroup | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const globeRef = useRef<Globe3DHandle>(null);
+  const [autoRotate, setAutoRotate] = useState(false);
 
   // --- Control de Alarma Sonora ---
   const oscRef = useRef<OscillatorNode | null>(null);
@@ -639,16 +642,206 @@ export default function App() {
     setIsPlayingAlarm(true);
   };
 
+  const startSosHold = () => {
+    if (isSosHolding) return;
+    setIsSosHolding(true);
+    if (navigator.vibrate) {
+      navigator.vibrate([300, 100, 300, 100, 300]);
+    }
+    if (!isPlayingAlarm) {
+      toggleAlarm();
+    }
+  };
+
+  const stopSosHold = () => {
+    if (!isSosHolding) return;
+    setIsSosHolding(false);
+    if (navigator.vibrate) {
+      navigator.vibrate(0);
+    }
+    if (isPlayingAlarm) {
+      toggleAlarm();
+    }
+  };
+
   // --- Exportación a PDF ---
   const exportPDF = async () => {
     if (!dashboardRef.current || isExporting) return;
     setIsExporting(true);
+    globeRef.current?.renderNow();
+
+    const resolveCssColorToRgba = (() => {
+      const helper = document.createElement('canvas');
+      helper.width = 1;
+      helper.height = 1;
+      const ctx = helper.getContext('2d', { willReadFrequently: true });
+
+      return (colorToken: string): string => {
+        if (!ctx || !colorToken) return 'rgba(100, 116, 139, 0.5)';
+        try {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = 'rgba(0, 0, 0, 0)';
+          ctx.fillStyle = colorToken;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          const alpha = Number((a / 255).toFixed(3));
+          return alpha >= 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${alpha})`;
+        } catch {
+          return 'rgba(100, 116, 139, 0.5)';
+        }
+      };
+    })();
+
+    const replaceUnsupportedColorFns = (rawValue: string, stripGradientColorSpace = true): string => {
+      const fnNames = ['color-mix(', 'oklch(', 'oklab(', 'color(', 'lch(', 'lab('];
+      let out = rawValue;
+
+      for (const fn of fnNames) {
+        let lower = out.toLowerCase();
+        let idx = lower.indexOf(fn);
+        let guard = 0;
+        const maxPasses = Math.max(200, out.length);
+        while (idx !== -1 && guard < maxPasses) {
+          guard++;
+          const prevChar = idx > 0 ? out[idx - 1] : '';
+          if (/[a-z0-9_-]/i.test(prevChar)) {
+            idx = lower.indexOf(fn, idx + fn.length);
+            continue;
+          }
+          let depth = 0;
+          let end = -1;
+          for (let i = idx + fn.length - 1; i < out.length; i++) {
+            if (out[i] === '(') depth++;
+            else if (out[i] === ')') {
+              depth--;
+              if (depth === 0) {
+                end = i;
+                break;
+              }
+            }
+          }
+          if (end === -1) break;
+          const token = out.slice(idx, end + 1);
+          if (/var\(/i.test(token)) {
+            idx = lower.indexOf(fn, idx + fn.length);
+            continue;
+          }
+          const replacement = resolveCssColorToRgba(token);
+          out = out.slice(0, idx) + replacement + out.slice(end + 1);
+          lower = out.toLowerCase();
+          idx = lower.indexOf(fn, idx + replacement.length);
+        }
+      }
+
+      if (stripGradientColorSpace) {
+        out = out.replace(/\s+in\s+(oklab|oklch|srgb-linear|srgb|hsl|hwb|lab|lch)\b/gi, '');
+      } else {
+        out = out.replace(
+          /((?:linear|radial|conic)-gradient\([^;{}]*?)\s+in\s+(?:oklab|oklch|srgb-linear|srgb|hsl|hwb|lab|lch)\b/gi,
+          '$1'
+        );
+      }
+      return out;
+    };
 
     try {
       const canvas = await html2canvas(dashboardRef.current, {
         scale: 2,
         useCORS: true,
-        backgroundColor: isDark ? '#080a0f' : '#f4f6f8'
+        logging: false,
+        backgroundColor: isDark ? '#080a0f' : '#f4f6f8',
+        onclone: (clonedDoc) => {
+          const view = clonedDoc.defaultView || window;
+          const unsupportedRe = /(oklab|oklch|color-mix|color\(|lch\(|lab\()/i;
+
+          // 1. Sanitize <style> rules completely (no 40-token cap)
+          clonedDoc.querySelectorAll('style').forEach((styleTag) => {
+            if (styleTag.textContent && unsupportedRe.test(styleTag.textContent)) {
+              styleTag.textContent = replaceUnsupportedColorFns(styleTag.textContent, false);
+            }
+          });
+
+          // 2. Resolve any CSS custom properties (--*) on :root that still contain oklch/oklab/color-mix
+          const rootEl = clonedDoc.documentElement;
+          const rootCs = view.getComputedStyle(rootEl);
+          for (let i = 0; i < rootCs.length; i++) {
+            const propName = rootCs[i];
+            if (!propName.startsWith('--')) continue;
+            const rawVal = rootCs.getPropertyValue(propName).trim();
+            if (rawVal && unsupportedRe.test(rawVal)) {
+              rootEl.style.setProperty(propName, replaceUnsupportedColorFns(rawVal, true), 'important');
+            }
+          }
+
+          // 3. Patch every computed property parsed by html2canvas (including -webkit-text-stroke-color)
+          const colorProps = [
+            'color',
+            '-webkit-text-stroke-color',
+            '-webkit-text-fill-color',
+            'background-color',
+            'border-top-color',
+            'border-right-color',
+            'border-bottom-color',
+            'border-left-color',
+            'outline-color',
+            'text-decoration-color',
+            'caret-color',
+            'column-rule-color',
+            'accent-color',
+            'fill',
+            'stroke',
+            'stop-color',
+            'flood-color',
+            'lighting-color'
+          ];
+          const compositeProps = [
+            'background-image',
+            'box-shadow',
+            'text-shadow',
+            'text-decoration',
+            'list-style-image',
+            'border-image-source'
+          ];
+
+          const allElements = [
+            clonedDoc.documentElement,
+            clonedDoc.body,
+            ...Array.from(clonedDoc.querySelectorAll('*'))
+          ].filter(Boolean) as Array<HTMLElement | SVGElement>;
+
+          const patches: Array<{ el: HTMLElement | SVGElement; prop: string; val: string }> = [];
+
+          allElements.forEach((el) => {
+            const cs = view.getComputedStyle(el);
+            for (const prop of colorProps) {
+              const val = cs.getPropertyValue(prop);
+              if (val && unsupportedRe.test(val)) {
+                patches.push({ el, prop, val: resolveCssColorToRgba(val) });
+              }
+            }
+            for (const prop of compositeProps) {
+              const val = cs.getPropertyValue(prop);
+              if (val && val !== 'none' && (unsupportedRe.test(val) || /\s+in\s+ok/i.test(val))) {
+                patches.push({ el, prop, val: replaceUnsupportedColorFns(val, true) });
+              }
+            }
+            // Sanitize inline SVG presentation attributes if any
+            if (el instanceof SVGElement) {
+              for (const attr of ['fill', 'stroke', 'stop-color', 'flood-color']) {
+                const attrVal = el.getAttribute(attr);
+                if (attrVal && unsupportedRe.test(attrVal)) {
+                  el.setAttribute(attr, resolveCssColorToRgba(attrVal));
+                }
+              }
+            }
+          });
+
+          patches.forEach(({ el, prop, val }) => {
+            if (el.style) {
+              el.style.setProperty(prop, val, 'important');
+            }
+          });
+        }
       });
 
       const imgData = canvas.toDataURL('image/jpeg', 0.9);
@@ -664,6 +857,7 @@ export default function App() {
       pdf.save(`GeoSigma_Reporte_${new Date().getTime()}.pdf`);
     } catch (e) {
       console.error('Error al exportar PDF:', e);
+      setError('No se pudo generar el PDF en este navegador. Intente nuevamente.');
     } finally {
       setIsExporting(false);
     }
@@ -676,9 +870,7 @@ export default function App() {
         (position) => {
           const { latitude, longitude } = position.coords;
           setUserLoc([latitude, longitude]);
-          if (mapRef.current) {
-            mapRef.current.flyTo([latitude, longitude], 6, { animate: true, duration: 1.5 });
-          }
+          globeRef.current?.flyTo(latitude, longitude, 1.95);
         },
         (err) => {
           console.error('Error obteniendo ubicación:', err);
@@ -726,6 +918,8 @@ export default function App() {
   useEffect(() => {
     if (data) {
       const newCriticals = data.mapa_global.filter((z) => {
+        // Solo eventos dentro de ventana temporal activa (24h) disparan alarma crítica
+        if (!isZoneInTemporalWindow(z, 24)) return false;
         const isHighMag = z.mag_max >= 6.0;
         const isHighRisk = z.score_tcds >= 8.0;
         const isShallowDangerous = z.mag_max >= 5.0 && z.profundidad_media_km < 10;
@@ -745,13 +939,6 @@ export default function App() {
           console.warn('Audio Context blocked by browser auto-play policy');
         }
         setReportMeta({ type: 'critical', visible: true });
-      } else {
-        setReportMeta({ type: 'info', visible: true });
-
-        const timer = setTimeout(() => {
-          setReportMeta((prev) => (prev ? { ...prev, visible: false } : null));
-        }, 6000);
-        return () => clearTimeout(timer);
       }
     }
   }, [data]);
@@ -811,50 +998,19 @@ export default function App() {
     []
   );
 
-  const fetchData = async () => {
+  const fetchData = async (mode: DataSourceMode = sourceMode) => {
     try {
-      const results = await Promise.allSettled([
-        fetch(USGS_DAY_URL).then((res) => {
-          if (!res.ok) throw new Error(`USGS Day HTTP ${res.status}`);
-          return res.json();
-        }),
-        fetch(USGS_WEEK_25_URL).then((res) => {
-          if (!res.ok) throw new Error(`USGS Week HTTP ${res.status}`);
-          return res.json();
-        })
-      ]);
-
-      const featureMap = new Map<string, any>();
-      let latestGenerated = 0;
-      let anySuccess = false;
-
-      results.forEach((res) => {
-        if (res.status === 'fulfilled' && res.value) {
-          anySuccess = true;
-          const gen = Number(res.value?.metadata?.generated || 0);
-          if (gen > latestGenerated) latestGenerated = gen;
-          const feats = Array.isArray(res.value?.features) ? res.value.features : [];
-          feats.forEach((f: any) => {
-            if (f?.id && !featureMap.has(f.id)) {
-              featureMap.set(f.id, f);
-            }
-          });
-        }
-      });
-
-      if (!anySuccess) {
-        throw new Error('No se pudo conectar con los feeds en vivo del USGS');
-      }
-
-      const transformed = transformUsgsToTectonicData(
-        Array.from(featureMap.values()),
-        latestGenerated || Date.now()
-      );
-      setData(transformed);
+      const payload =
+        mode === 'firebase' ? await fetchOmniKernelFirebase() : await fetchOmniKernelLive();
+      setData(payload);
       setError(null);
     } catch (err) {
       console.error(err);
-      setError('Falla en la recepción desde USGS. Reintentando enlace...');
+      setError(
+        mode === 'firebase'
+          ? 'Falla al conectar con el backend Firebase remoto. Reintentando enlace...'
+          : 'Falla en la recepción desde USGS / NOAA. Reintentando enlace...'
+      );
       setData((prev) => prev || mockData);
     } finally {
       setLoading(false);
@@ -862,232 +1018,31 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 30 * 60 * 1000); // Actualizar cada 30 minutos
+    prevSnapshotsRef.current = new Map();
+    setLoading(true);
+    fetchData(sourceMode);
+    const interval = setInterval(() => fetchData(sourceMode), 30 * 60 * 1000); // Actualizar cada 30 minutos
     return () => clearInterval(interval);
-  }, []);
+  }, [sourceMode]);
 
-  // --- Inicialización Segura del Mapa (siempre montado en el DOM) + ResizeObserver ---
-  useEffect(() => {
-    const container = mapContainerRef.current;
-    if (!container) return;
-
-    if (!mapRef.current) {
-      mapRef.current = L.map(container, {
-        center: [20, 0],
-        zoom: 2,
-        minZoom: 2,
-        maxZoom: 18,
-        worldCopyJump: true,
-        zoomControl: false,
-        attributionControl: false
-      });
-
-      markersRef.current = L.markerClusterGroup({
-        chunkedLoading: true,
-        maxClusterRadius: 50,
-        spiderfyOnMaxZoom: true,
-        showCoverageOnHover: false,
-        iconCreateFunction: function (cluster) {
-          const count = cluster.getChildCount();
-          const markers = cluster.getAllChildMarkers();
-          let hasCritical = false;
-          let hasWarning = false;
-
-          for (let i = 0; i < markers.length; i++) {
-            const status = (markers[i].options as any).zoneStatus;
-            if (status === 'Crítico') hasCritical = true;
-            else if (status === 'En Observación') hasWarning = true;
-          }
-
-          let bgColor = '#10b981';
-          let borderColor = 'rgba(16, 185, 129, 0.4)';
-          if (hasCritical) {
-            bgColor = '#ef4444';
-            borderColor = 'rgba(239, 68, 68, 0.4)';
-          } else if (hasWarning) {
-            bgColor = '#f59e0b';
-            borderColor = 'rgba(245, 158, 11, 0.4)';
-          }
-
-          return L.divIcon({
-            html: `<div style="background-color: ${bgColor}; border: 4px solid ${borderColor}; color: white; border-radius: 50%; width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-family: monospace; box-shadow: 0 0 10px rgba(0,0,0,0.45);">${count}</div>`,
-            className: 'custom-cluster-icon bg-transparent border-none',
-            iconSize: L.point(36, 36)
-          });
-        }
-      }).addTo(mapRef.current);
-
-      userMarkerRef.current = L.layerGroup().addTo(mapRef.current);
-
-      // Asegura recálculo de dimensiones iniciales tras montaje
-      requestAnimationFrame(() => {
-        mapRef.current?.invalidateSize();
-      });
-    }
-
-    const resizeObserver = new ResizeObserver(() => {
-      mapRef.current?.invalidateSize();
-    });
-    resizeObserver.observe(container);
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, []);
-
-  // Limpieza al desmontar la app
+  // Limpieza de alarma sonora al desmontar la app
   useEffect(() => {
     return () => {
-      if (mapRef.current) {
-        mapRef.current.remove();
-        mapRef.current = null;
-      }
       if (sweepIntervalRef.current !== null) {
         window.clearInterval(sweepIntervalRef.current);
       }
     };
   }, []);
 
-  // Control de Tiles según tema claro/oscuro
-  useEffect(() => {
-    if (!mapRef.current) return;
-    if (tileLayerRef.current) {
-      mapRef.current.removeLayer(tileLayerRef.current);
-    }
-    const tileUrl = isDark
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-      : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png';
-
-    tileLayerRef.current = L.tileLayer(tileUrl, {
-      subdomains: 'abcd',
-      maxZoom: 19
-    }).addTo(mapRef.current);
-  }, [isDark]);
-
-  // Renderizado de marcadores pulsantes y clusters
-  useEffect(() => {
-    if (filteredData && markersRef.current && mapRef.current) {
-      markersRef.current.clearLayers();
-
-      filteredData.forEach((zone) => {
-        if (
-          zone.lat !== undefined &&
-          zone.lng !== undefined &&
-          !Number.isNaN(zone.lat) &&
-          !Number.isNaN(zone.lng)
-        ) {
-          const color =
-            zone.estado === 'Crítico'
-              ? '#ef4444'
-              : zone.estado === 'En Observación'
-              ? '#f59e0b'
-              : '#10b981';
-
-          const radius = Math.max(12, zone.mag_max * 5);
-          const containerSize = radius * 4;
-          const pulseDuration =
-            zone.estado === 'Crítico' ? '1s' : zone.estado === 'En Observación' ? '2s' : '4s';
-          const innerDotRadius = Math.max(6, radius * 0.4);
-
-          const iconHtml = `
-            <div class="relative flex items-center justify-center w-full h-full group">
-               <span class="absolute inline-flex rounded-full opacity-75" style="background-color: ${color}; width: ${radius}px; height: ${radius}px; animation: map-ping ${pulseDuration} cubic-bezier(0, 0, 0.2, 1) infinite;"></span>
-               <span class="absolute inline-flex rounded-full backdrop-blur-sm shadow-xl" style="background-color: ${color}20; border: 1px solid ${color}80; width: ${radius}px; height: ${radius}px; box-shadow: 0 0 15px ${color}40;"></span>
-               <span class="relative inline-flex rounded-full" style="background-color: ${color}; width: ${innerDotRadius}px; height: ${innerDotRadius}px; box-shadow: 0 0 5px ${color};"></span>
-            </div>
-          `;
-
-          const marker = L.marker([zone.lat, zone.lng], {
-            icon: L.divIcon({
-              html: iconHtml,
-              className: 'bg-transparent border-none',
-              iconSize: [containerSize, containerSize],
-              iconAnchor: [containerSize / 2, containerSize / 2]
-            })
-          });
-
-          (marker as any).options.zoneStatus = zone.estado;
-
-          marker
-            .bindTooltip(
-              `
-            <div class="p-0.5 min-w-[160px]">
-              <div class="font-bold text-sm mb-1 text-[var(--text-main)]">${zone.nombre}</div>
-              <div class="flex items-center gap-1.5 mb-2 text-[11px]">
-                  <span class="w-2 h-2 rounded-full" style="background-color: ${color}"></span>
-                  <span style="color: ${color}" class="font-medium">${zone.estado}</span>
-              </div>
-              <div class="grid grid-cols-2 gap-y-2 gap-x-3 text-[11px] bg-[var(--bg)]/50 p-2 rounded border border-[var(--border)]">
-                 <div class="flex flex-col"><span class="text-[var(--text-dim)] text-[9px] uppercase tracking-wide">Magnitud</span><span class="font-mono font-bold ${zone.mag_max >= 6 ? 'text-[var(--accent-red)]' : 'text-[var(--text-main)]'}">${zone.mag_max.toFixed(1)} Mw</span></div>
-                 <div class="flex flex-col"><span class="text-[var(--text-dim)] text-[9px] uppercase tracking-wide">Profundidad</span><span class="font-mono font-bold text-blue-500">${zone.profundidad_media_km} km</span></div>
-                 <div class="flex flex-col col-span-2 pt-1.5 border-t border-[var(--border)]"><span class="text-[var(--text-dim)] text-[9px] uppercase tracking-wide">Riesgo TCDS</span><span class="font-mono font-bold text-[var(--text-main)]">${zone.score_tcds.toFixed(1)} / 10</span></div>
-              </div>
-            </div>
-          `,
-              {
-                direction: 'top',
-                className: 'custom-map-tooltip',
-                offset: [0, -10],
-                opacity: 1
-              }
-            )
-            .on('click', () => {
-              handleSelectZone(zone);
-            })
-            .addTo(markersRef.current!);
-        }
-      });
-    }
-  }, [filteredData]);
-
-  // Marcador de ubicación del usuario
-  useEffect(() => {
-    if (userLoc && userMarkerRef.current && mapRef.current) {
-      userMarkerRef.current.clearLayers();
-
-      L.circleMarker(userLoc, {
-        radius: 20,
-        fillColor: '#3b82f6',
-        color: '#3b82f6',
-        weight: 1,
-        opacity: 0.3,
-        fillOpacity: 0.1
-      }).addTo(userMarkerRef.current);
-
-      L.circleMarker(userLoc, {
-        radius: 6,
-        fillColor: '#3b82f6',
-        color: '#ffffff',
-        weight: 2,
-        opacity: 1,
-        fillOpacity: 1
-      })
-        .bindTooltip(
-          `
-        <div class="font-bold text-sm">Tu Ubicación</div>
-        <div class="text-[10px] opacity-80 flex items-center justify-between gap-3 mt-0.5">
-           <span>Lat: ${userLoc[0].toFixed(4)}</span>
-           <span>Lng: ${userLoc[1].toFixed(4)}</span>
-        </div>
-      `,
-          { direction: 'top', offset: [0, -10], className: 'custom-map-tooltip' }
-        )
-        .addTo(userMarkerRef.current);
-    }
-  }, [userLoc]);
-
   const handleSelectZone = (zone: Region) => {
     setSelectedZone(zone);
-    setIsRadarOpen(true);
     if (
-      mapRef.current &&
       zone.lat !== undefined &&
       zone.lng !== undefined &&
       !Number.isNaN(zone.lat) &&
       !Number.isNaN(zone.lng)
     ) {
-      mapRef.current.flyTo([zone.lat, zone.lng], 7, { animate: true, duration: 1.2 });
+      globeRef.current?.flyTo(zone.lat, zone.lng, 1.9);
     }
   };
 
@@ -1104,17 +1059,17 @@ export default function App() {
       className="flex flex-col h-screen w-full bg-[var(--bg)] text-[var(--text-main)] font-sans selection:bg-[var(--accent-green)]/30 overflow-hidden"
     >
       {/* HEADER COMPACTO */}
-      <header className="h-14 px-4 sm:px-6 shrink-0 flex justify-between items-center border-b border-[var(--border)] bg-[var(--panel)]/95 backdrop-blur-md z-[1100]">
-        <div className="flex items-center gap-4 min-w-0">
+      <header className="h-14 px-3 sm:px-5 shrink-0 flex justify-between items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] z-[1100]">
+        <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-baseline gap-2 min-w-0">
             <h1 className="text-lg sm:text-xl tracking-tight font-bold text-[var(--text-main)] whitespace-nowrap">
               GeoSigma
             </h1>
-            <span className="hidden md:inline text-xs text-[var(--text-dim)] whitespace-nowrap">
-              Monitor Tectónico Global
+            <span className="hidden xl:inline text-xs text-[var(--text-dim)] whitespace-nowrap truncate max-w-[280px]">
+              {tOmni.subtitle}
             </span>
           </div>
-          <span className="hidden lg:inline text-[11px] text-[var(--text-dim)] border-l border-[var(--border)] pl-4 whitespace-nowrap font-mono tabular-nums">
+          <span className="hidden lg:inline text-[11px] text-[var(--text-dim)] border-l border-[var(--border)] pl-3 whitespace-nowrap font-mono tabular-nums">
             {data?.fuente ? `${data.fuente} · ` : ''}
             {data
               ? new Date(data.timestamp_utc).toLocaleString('es-ES', {
@@ -1128,10 +1083,53 @@ export default function App() {
           </span>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {/* Selector dual de fuente OmniKernel */}
+          <div
+            className="hidden sm:flex items-center bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-0.5 text-[11px] font-semibold"
+            role="group"
+            aria-label="Fuente de datos OmniKernel"
+          >
+            <button
+              onClick={() => setSourceMode('live')}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                sourceMode === 'live'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'text-[var(--text-dim)] hover:text-[var(--text-main)]'
+              }`}
+              title={tOmni.liveMode}
+            >
+              <Radio className="w-3 h-3" />
+              <span>En Vivo</span>
+            </button>
+            <button
+              onClick={() => setSourceMode('firebase')}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                sourceMode === 'firebase'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'text-[var(--text-dim)] hover:text-[var(--text-main)]'
+              }`}
+              title={tOmni.firebaseMode}
+            >
+              <Database className="w-3 h-3" />
+              <span>Firebase</span>
+            </button>
+          </div>
+
           <StatusBadge status={data?.estado_global || 'SINCRONIZANDO'} />
 
           <div className="h-5 w-px bg-[var(--border)] hidden sm:block" />
+
+          <button
+            onClick={() =>
+              setOmniLang((prev) => (prev === 'es' ? 'en' : prev === 'en' ? 'ja' : 'es'))
+            }
+            className="hidden md:inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-mono font-semibold border border-transparent hover:border-[var(--border)] hover:bg-[var(--panel-muted)] text-[var(--text-dim)] hover:text-[var(--text-main)] transition-colors whitespace-nowrap"
+            title="Idioma OmniKernel (ES / EN / JA)"
+          >
+            <Languages className="w-3.5 h-3.5" />
+            <span>{omniLang.toUpperCase()}</span>
+          </button>
 
           <button
             onClick={locateUser}
@@ -1179,7 +1177,7 @@ export default function App() {
           <button
             onClick={() => {
               setLoading(true);
-              fetchData();
+              fetchData(sourceMode);
             }}
             className="p-2 rounded-lg transition-colors border border-transparent hover:border-[var(--border)] hover:bg-[var(--panel-muted)] text-[var(--text-dim)] hover:text-[var(--text-main)]"
             title="Refrescar Datos"
@@ -1189,10 +1187,32 @@ export default function App() {
         </div>
       </header>
 
-      {/* ESPACIO PRINCIPAL: MAPA PROTAGONISTA 100% + MENÚS DESPLEGABLES */}
+      {/* ESPACIO PRINCIPAL: GLOBO 3D TRASLÚCIDO PROTAGONISTA 100% + MENÚS DESPLEGABLES */}
       <main className="flex-1 relative overflow-hidden bg-[var(--map-bg)]">
-        {/* MAPA LEAFLET FULL-BLEED */}
-        <div ref={mapContainerRef} className="absolute inset-0 z-0 w-full h-full" />
+        {/* GLOBO TERRÁQUEO 3D TRASLÚCIDO CON DIVISIONES POLÍTICAS Y FALLAS TECTÓNICAS */}
+        <Globe3D
+          ref={globeRef}
+          zones={filteredData}
+          prospectiveQuadrants={prospectiveQuadrants}
+          selectedZone={selectedZone}
+          userLoc={userLoc}
+          isDark={isDark}
+          focalCount={data?.omnikernel?.focal_zonas.length ?? 0}
+          autoRotate={autoRotate}
+          activeWindowHours={24}
+          onSelectZone={handleSelectZone}
+          onSelectQuadrant={(q) => {
+            globeRef.current?.flyTo(q.lat, q.lng, 1.95);
+            if (q.sourceZone) {
+              setSelectedZone(q.sourceZone);
+            }
+          }}
+          onSelectFocal={() => {
+            setIsMetricsOpen(true);
+            setMetricsTab('focal');
+            setIsFiltersOpen(false);
+          }}
+        />
 
         {/* Overlay ligero solo mientras carga por primera vez */}
         <AnimatePresence>
@@ -1201,7 +1221,7 @@ export default function App() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 z-[1050] bg-[var(--bg)]/80 backdrop-blur-sm flex flex-col items-center justify-center"
+              className="absolute inset-0 z-[1050] bg-[var(--bg)]/85 flex flex-col items-center justify-center"
             >
               <RefreshCw className="w-10 h-10 text-blue-500 animate-spin mb-3" />
               <p className="text-sm font-medium text-[var(--text-dim)]">Sincronizando con GeoSigma Global...</p>
@@ -1226,7 +1246,7 @@ export default function App() {
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: -24 }}
                 transition={{ duration: 0.2 }}
-                className="pointer-events-auto w-[310px] sm:w-[330px] max-w-[calc(100vw-56px)] h-full max-h-[calc(100vh-110px)] bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl shadow-xl flex flex-col overflow-hidden"
+                className="pointer-events-auto w-[310px] sm:w-[330px] max-w-[calc(100vw-56px)] h-full max-h-[calc(100vh-124px)] bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-xl flex flex-col overflow-hidden"
               >
                 <AnimatePresence mode="wait">
                   {!selectedZone ? (
@@ -1266,35 +1286,48 @@ export default function App() {
                           filteredData
                             .slice()
                             .reverse()
-                            .map((zone, idx) => (
-                              <div
-                                key={`${zone.nombre}-${idx}`}
-                                onClick={() => handleSelectZone(zone)}
-                                className="px-3.5 py-2.5 border-b border-[var(--border)] text-[13px] hover:bg-[var(--panel-muted)] cursor-pointer transition-colors"
-                              >
-                                <div className="flex justify-between items-start gap-2 mb-1">
-                                  <span className="font-semibold text-[var(--text-main)] leading-snug">
-                                    {zone.nombre}
-                                  </span>
-                                  <span
-                                    className={`font-mono tabular-nums font-semibold shrink-0 ${
-                                      zone.estado === 'Crítico'
-                                        ? 'text-[var(--accent-red)]'
-                                        : zone.estado === 'En Observación'
-                                        ? 'text-[var(--accent-yellow)]'
-                                        : 'text-[var(--accent-green)]'
-                                    }`}
-                                  >
-                                    {zone.mag_max.toFixed(1)} Mw
-                                  </span>
+                            .map((zone, idx) => {
+                              const inWin = isZoneInTemporalWindow(zone, 24);
+                              return (
+                                <div
+                                  key={`${zone.nombre}-${idx}`}
+                                  onClick={() => handleSelectZone(zone)}
+                                  className={`px-3.5 py-2.5 border-b border-[var(--border)] text-[13px] hover:bg-[var(--panel-muted)] cursor-pointer transition-colors ${
+                                    inWin ? '' : 'opacity-55'
+                                  }`}
+                                >
+                                  <div className="flex justify-between items-start gap-2 mb-1">
+                                    <span className="font-semibold text-[var(--text-main)] leading-snug">
+                                      {zone.nombre}
+                                    </span>
+                                    <span
+                                      className={`font-mono tabular-nums font-semibold shrink-0 ${
+                                        !inWin
+                                          ? 'text-[var(--text-dim)]'
+                                          : zone.estado === 'Crítico'
+                                          ? 'text-[var(--accent-red)]'
+                                          : zone.estado === 'En Observación'
+                                          ? 'text-[var(--accent-yellow)]'
+                                          : 'text-[var(--accent-green)]'
+                                      }`}
+                                    >
+                                      {zone.mag_max.toFixed(1)} Mw
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums flex items-center gap-2">
+                                    <span>Prof: {zone.profundidad_media_km} km</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>Score: {zone.score_tcds.toFixed(1)}</span>
+                                    {!inWin && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>Pasado (&gt;24h)</span>
+                                      </>
+                                    )}
+                                  </div>
                                 </div>
-                                <div className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums flex items-center gap-2">
-                                  <span>Prof: {zone.profundidad_media_km} km</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span>Score: {zone.score_tcds.toFixed(1)}</span>
-                                </div>
-                              </div>
-                            ))
+                              );
+                            })
                         )}
                       </div>
                     </motion.div>
@@ -1319,7 +1352,10 @@ export default function App() {
                           <h3 className="font-bold text-sm text-[var(--text-main)] mb-1.5 leading-tight">
                             {selectedZone.nombre}
                           </h3>
-                          <StatusBadge status={selectedZone.estado} />
+                          <StatusBadge
+                            status={selectedZone.estado}
+                            muted={!isZoneInTemporalWindow(selectedZone, 24)}
+                          />
                         </div>
                         <button
                           onClick={() => setIsRadarOpen(false)}
@@ -1338,7 +1374,13 @@ export default function App() {
                             <div className="text-[var(--text-dim)] flex items-center gap-1 mb-1">
                               <TrendingUp className="w-3.5 h-3.5" /> Mag Máxima
                             </div>
-                            <div className="font-mono tabular-nums text-lg font-bold text-[var(--accent-red)]">
+                            <div
+                              className={`font-mono tabular-nums text-lg font-bold ${
+                                isZoneInTemporalWindow(selectedZone, 24)
+                                  ? 'text-[var(--accent-red)]'
+                                  : 'text-[var(--text-dim)]'
+                              }`}
+                            >
                               {selectedZone.mag_max.toFixed(1)}{' '}
                               <span className="text-[11px] font-normal text-[var(--text-dim)]">Mw</span>
                             </div>
@@ -1366,44 +1408,50 @@ export default function App() {
 
                           <div className="space-y-3 pl-1">
                             {selectedZone.historial && selectedZone.historial.length > 0
-                              ? selectedZone.historial.slice(0, 20).map((ev, i) => (
-                                  <div
-                                    key={ev.id || i}
-                                    className="p-2.5 rounded-lg bg-[var(--panel-muted)] border border-[var(--border)]"
-                                  >
-                                    <div className="flex items-start justify-between gap-2 mb-1">
-                                      <p className="text-[var(--text-main)] font-medium text-xs leading-tight">
-                                        {ev.titulo || (i === 0 ? 'Evento Principal Detectado' : 'Evento Secundario')}
+                              ? selectedZone.historial.slice(0, 20).map((ev, i) => {
+                                  const evAgeH = (Date.now() - new Date(ev.timestamp).getTime()) / 3600000;
+                                  const evInWin = Number.isNaN(evAgeH) || evAgeH <= 24;
+                                  return (
+                                    <div
+                                      key={ev.id || i}
+                                      className={`p-2.5 rounded-lg bg-[var(--panel-muted)] border border-[var(--border)] ${
+                                        evInWin ? '' : 'opacity-60'
+                                      }`}
+                                    >
+                                      <div className="flex items-start justify-between gap-2 mb-1">
+                                        <p className="text-[var(--text-main)] font-medium text-xs leading-tight">
+                                          {ev.titulo || (i === 0 ? 'Evento Principal Detectado' : 'Evento Secundario')}
+                                        </p>
+                                        {ev.url && (
+                                          <a
+                                            href={ev.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="text-[10px] font-semibold text-blue-500 hover:underline shrink-0"
+                                          >
+                                            USGS
+                                          </a>
+                                        )}
+                                      </div>
+                                      <p className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums flex items-center gap-2">
+                                        <span className={i === 0 && evInWin ? 'text-[var(--accent-red)] font-bold' : ''}>
+                                          {Number(ev.magnitud).toFixed(1)} Mw
+                                        </span>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{ev.profundidad} km</span>
+                                        <span aria-hidden="true">·</span>
+                                        <span>
+                                          {new Date(ev.timestamp).toLocaleString([], {
+                                            month: 'short',
+                                            day: 'numeric',
+                                            hour: '2-digit',
+                                            minute: '2-digit'
+                                          })}
+                                        </span>
                                       </p>
-                                      {ev.url && (
-                                        <a
-                                          href={ev.url}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="text-[10px] font-semibold text-blue-500 hover:underline shrink-0"
-                                        >
-                                          USGS
-                                        </a>
-                                      )}
                                     </div>
-                                    <p className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums flex items-center gap-2">
-                                      <span className={i === 0 ? 'text-[var(--accent-red)] font-bold' : ''}>
-                                        {Number(ev.magnitud).toFixed(1)} Mw
-                                      </span>
-                                      <span aria-hidden="true">·</span>
-                                      <span>{ev.profundidad} km</span>
-                                      <span aria-hidden="true">·</span>
-                                      <span>
-                                        {new Date(ev.timestamp).toLocaleString([], {
-                                          month: 'short',
-                                          day: 'numeric',
-                                          hour: '2-digit',
-                                          minute: '2-digit'
-                                        })}
-                                      </span>
-                                    </p>
-                                  </div>
-                                ))
+                                  );
+                                })
                               : Array.from({ length: Math.min(4, Math.max(1, selectedZone.n_eventos)) }).map(
                                   (_, i) => (
                                     <div
@@ -1439,7 +1487,7 @@ export default function App() {
           {!isRadarOpen && (
             <button
               onClick={() => setIsRadarOpen(true)}
-              className="pointer-events-auto flex items-center gap-2 px-3 py-2 bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl shadow-lg text-xs font-semibold text-[var(--text-main)] hover:bg-[var(--panel-muted)] transition-colors whitespace-nowrap"
+              className="pointer-events-auto flex items-center gap-2 px-3 py-2 bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-lg text-xs font-semibold text-[var(--text-main)] hover:bg-[var(--panel-muted)] transition-colors whitespace-nowrap"
             >
               <Radar className="w-4 h-4 text-[var(--accent-green)]" />
               <span>Radar</span>
@@ -1461,7 +1509,7 @@ export default function App() {
           {/* Fila de pestañas desplegables + búsqueda rápida */}
           <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
             {/* Buscador rápido */}
-            <div className="bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl px-3 py-1.5 shadow-lg flex items-center gap-2">
+            <div className="bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl px-3 py-1.5 shadow-lg flex items-center gap-2">
               <Search className="w-3.5 h-3.5 text-[var(--text-dim)] shrink-0" />
               <input
                 type="text"
@@ -1487,7 +1535,7 @@ export default function App() {
                 setIsMetricsOpen((v) => !v);
                 setIsFiltersOpen(false);
               }}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-lg backdrop-blur-md transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-lg transition-colors whitespace-nowrap ${
                 isMetricsOpen
                   ? 'bg-blue-600 text-white border-blue-600'
                   : 'bg-[var(--panel)]/95 text-[var(--text-main)] border-[var(--border)] hover:bg-[var(--panel-muted)]'
@@ -1504,7 +1552,7 @@ export default function App() {
                 setIsFiltersOpen((v) => !v);
                 setIsMetricsOpen(false);
               }}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-lg backdrop-blur-md transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-lg transition-colors whitespace-nowrap ${
                 isFiltersOpen || activeFiltersCount > 0
                   ? 'bg-blue-600 text-white border-blue-600'
                   : 'bg-[var(--panel)]/95 text-[var(--text-main)] border-[var(--border)] hover:bg-[var(--panel-muted)]'
@@ -1518,7 +1566,7 @@ export default function App() {
             {/* Botón desplegable: Registro Prospectivo */}
             <button
               onClick={() => setIsProspectiveOpen((v) => !v)}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-lg backdrop-blur-md transition-colors whitespace-nowrap ${
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-lg transition-colors whitespace-nowrap ${
                 isProspectiveOpen
                   ? 'bg-blue-600 text-white border-blue-600'
                   : 'bg-[var(--panel)]/95 text-[var(--text-main)] border-[var(--border)] hover:bg-[var(--panel-muted)]'
@@ -1536,7 +1584,7 @@ export default function App() {
             </button>
           </div>
 
-          {/* Panel Desplegable: Métricas Tectónicas */}
+          {/* Panel Desplegable: Métricas Tectónicas & OmniKernel TCDS Unified */}
           <AnimatePresence>
             {isMetricsOpen && (
               <motion.div
@@ -1544,36 +1592,392 @@ export default function App() {
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
                 transition={{ duration: 0.18 }}
-                className="pointer-events-auto relative z-[1030] w-full sm:w-[380px] bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl p-3.5 shadow-xl grid grid-cols-2 gap-3"
+                className="pointer-events-auto relative z-[1030] w-full sm:w-[470px] max-h-[calc(100vh-120px)] bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-2xl flex flex-col overflow-hidden"
               >
-                <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3">
-                  <div className="text-[11px] text-[var(--text-dim)]">Tensión Tectónica Global</div>
-                  <div className="text-xl font-bold font-mono tabular-nums text-[var(--text-main)] mt-0.5">
-                    {vftPercent.toFixed(1)}%
+                {/* Selector móvil de fuente + cabecera OmniKernel */}
+                <div className="px-3.5 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0 bg-[var(--panel-muted)]/70">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[var(--text-main)] truncate">
+                      GeoSigma TCDS · OmniKernel Unified
+                    </div>
+                    <div className="text-[10px] font-mono text-[var(--text-dim)] truncate">
+                      DOI 10.5281/zenodo.18712553 · ORCID 0009-0005-6358-9910
+                    </div>
                   </div>
-                  <div className="h-1.5 bg-[var(--bg)] rounded mt-2 overflow-hidden border border-[var(--border)]">
-                    <motion.div
-                      initial={{ width: 0 }}
-                      animate={{ width: `${vftPercent}%` }}
-                      className="h-full bg-gradient-to-r from-[var(--accent-green)] to-[var(--accent-yellow)] rounded"
-                    />
+                  <div className="flex sm:hidden items-center gap-1">
+                    <button
+                      onClick={() => setSourceMode('live')}
+                      className={`px-2 py-1 rounded text-[10px] font-semibold ${
+                        sourceMode === 'live' ? 'bg-blue-600 text-white' : 'bg-[var(--bg)] text-[var(--text-dim)]'
+                      }`}
+                    >
+                      Live
+                    </button>
+                    <button
+                      onClick={() => setSourceMode('firebase')}
+                      className={`px-2 py-1 rounded text-[10px] font-semibold ${
+                        sourceMode === 'firebase' ? 'bg-blue-600 text-white' : 'bg-[var(--bg)] text-[var(--text-dim)]'
+                      }`}
+                    >
+                      Firebase
+                    </button>
                   </div>
                 </div>
 
-                <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3">
-                  <div className="text-[11px] text-[var(--text-dim)]">Salud de la Corteza</div>
-                  <div className="text-xl font-bold font-mono tabular-nums text-[var(--text-main)] mt-0.5">
-                    {data?.metricas.b_value.toFixed(2) || '---'}
-                  </div>
-                  <div
-                    className={`text-[10px] mt-1.5 font-medium ${
-                      data && data.metricas.b_value > 0.7
-                        ? 'text-[var(--accent-green)]'
-                        : 'text-[var(--accent-red)]'
-                    }`}
-                  >
-                    {data && data.metricas.b_value > 0.7 ? '✓ Umbral seguro' : '⚠ Bloqueo de energía'}
-                  </div>
+                {/* Sub-pestañas OmniKernel */}
+                <div className="flex items-center gap-1 p-1.5 border-b border-[var(--border)] bg-[var(--bg)]/50 overflow-x-auto shrink-0">
+                  {[
+                    { id: 'tcds', label: 'TCDS' },
+                    { id: 'eveto', label: 'E-Veto & G_ext' },
+                    { id: 'serie7d', label: 'Serie 7D' },
+                    { id: 'focal', label: `Focal (${data?.omnikernel?.focal_zonas.length ?? 0})` },
+                    { id: 'forensic', label: 'Forense & SOS' }
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      onClick={() => setMetricsTab(tab.id as any)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        metricsTab === tab.id
+                          ? 'bg-[var(--panel)] text-[var(--text-main)] shadow-sm border border-[var(--border)]'
+                          : 'text-[var(--text-dim)] hover:text-[var(--text-main)]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="p-3.5 overflow-y-auto space-y-3">
+                  {metricsTab === 'tcds' && (
+                    <>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3">
+                          <div className="text-[11px] text-[var(--text-dim)]">{tOmni.vft}</div>
+                          <div className="flex items-baseline justify-between gap-2 mt-0.5">
+                            <div className="text-xl font-bold font-mono tabular-nums text-[var(--text-main)]">
+                              {data?.omnikernel ? data.omnikernel.vft.toFixed(4) : `${vftPercent.toFixed(1)}%`}
+                            </div>
+                            <span className="text-[10px] font-mono text-[var(--text-dim)]">
+                              {vftPercent.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 bg-[var(--bg)] rounded mt-2 overflow-hidden border border-[var(--border)] relative">
+                            <motion.div
+                              initial={{ width: 0 }}
+                              animate={{ width: `${vftPercent}%` }}
+                              className="h-full bg-gradient-to-r from-[var(--accent-green)] via-[var(--accent-yellow)] to-[var(--accent-red)] rounded"
+                            />
+                          </div>
+                          <div className="text-[10px] font-mono text-[var(--text-dim)] mt-1">
+                            alert ≥ {OMNIKERNEL_CONFIG.VFT_ALERTA.toFixed(2)} · watch ≥ {OMNIKERNEL_CONFIG.VFT_WATCH.toFixed(2)}
+                          </div>
+                        </div>
+
+                        <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3">
+                          <div className="text-[11px] text-[var(--text-dim)]">{tOmni.bvalue}</div>
+                          <div className="text-xl font-bold font-mono tabular-nums text-[var(--text-main)] mt-0.5">
+                            {data?.metricas.b_value.toFixed(4) || '---'}
+                          </div>
+                          <div
+                            className={`text-[10px] mt-1.5 font-medium ${
+                              data && data.metricas.b_value > OMNIKERNEL_CONFIG.BVALUE_CRITICO
+                                ? 'text-[var(--accent-green)]'
+                                : 'text-[var(--accent-red)]'
+                            }`}
+                          >
+                            {data && data.metricas.b_value > OMNIKERNEL_CONFIG.BVALUE_CRITICO
+                              ? `✓ Umbral seguro (crit < ${OMNIKERNEL_CONFIG.BVALUE_CRITICO})`
+                              : `⚠ Bloqueo de energía (< ${OMNIKERNEL_CONFIG.BVALUE_CRITICO})`}
+                          </div>
+                        </div>
+                      </div>
+
+                      {data?.omnikernel && (
+                        <div className="grid grid-cols-3 gap-2.5">
+                          <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-2.5">
+                            <div className="text-[10px] text-[var(--text-dim)]">{tOmni.psi}</div>
+                            <div
+                              className={`text-base font-bold font-mono tabular-nums mt-0.5 ${
+                                data.omnikernel.psi >= OMNIKERNEL_CONFIG.PSI_NUCLEACION
+                                  ? 'text-[var(--accent-red)]'
+                                  : data.omnikernel.psi >= OMNIKERNEL_CONFIG.PSI_DISIPACION
+                                  ? 'text-[var(--accent-yellow)]'
+                                  : 'text-[var(--accent-green)]'
+                              }`}
+                            >
+                              {data.omnikernel.psi.toFixed(4)}
+                            </div>
+                            <div className="text-[9px] font-mono text-[var(--text-dim)]">G·(1+A)/(H+ε)</div>
+                          </div>
+
+                          <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-2.5">
+                            <div className="text-[10px] text-[var(--text-dim)]">{tOmni.gext}</div>
+                            <div
+                              className={`text-base font-bold font-mono tabular-nums mt-0.5 ${
+                                data.omnikernel.gext.G_ext > 0.4
+                                  ? 'text-[var(--accent-yellow)]'
+                                  : 'text-[var(--accent-green)]'
+                              }`}
+                            >
+                              {data.omnikernel.gext.G_ext.toFixed(4)}
+                            </div>
+                            <div className="text-[9px] font-mono text-[var(--text-dim)] truncate">
+                              {data.omnikernel.gext.fuente}
+                            </div>
+                          </div>
+
+                          <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-2.5">
+                            <div className="text-[10px] text-[var(--text-dim)]">{tOmni.avec}</div>
+                            <div
+                              className={`text-base font-bold font-mono tabular-nums mt-0.5 ${
+                                data.omnikernel.avec.es_syzygy
+                                  ? 'text-[var(--accent-yellow)]'
+                                  : 'text-[var(--accent-green)]'
+                              }`}
+                            >
+                              {data.omnikernel.avec.A_vec.toFixed(4)}
+                            </div>
+                            <div className="text-[9px] font-mono text-[var(--text-dim)]">
+                              {data.omnikernel.avec.fase_deg.toFixed(1)}° · {data.omnikernel.avec.es_syzygy ? 'SYZYGY' : 'normal'}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {data?.omnikernel && (
+                        <div className="flex items-center justify-between text-[11px] font-mono bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg px-3 py-2 text-[var(--text-dim)]">
+                          <span>ICG: <strong className="text-[var(--text-main)]">{data.omnikernel.hmag.ICG.toFixed(4)}</strong></span>
+                          <span>n={data.omnikernel.hmag.n}</span>
+                          <span>conf: <strong className="text-[var(--text-main)]">{data.omnikernel.hmag.conf}</strong></span>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {metricsTab === 'eveto' && data?.omnikernel && (
+                    <div className="space-y-3">
+                      <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold text-[var(--text-main)]">Compuerta E-Veto</span>
+                          <span
+                            className={`text-xs font-bold ${
+                              data.omnikernel.eveto.ok ? 'text-[var(--accent-green)]' : 'text-[var(--accent-red)]'
+                            }`}
+                          >
+                            {data.omnikernel.eveto.ok ? tOmni.evetoOk : tOmni.evetoFail}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+                          <div>
+                            <span className="text-[var(--text-dim)]">ΔH: </span>
+                            <span className={data.omnikernel.eveto.ok ? 'text-[var(--accent-green)]' : 'text-[var(--accent-red)]'}>
+                              {data.omnikernel.eveto.dH >= 0 ? `+${data.omnikernel.eveto.dH.toFixed(6)}` : data.omnikernel.eveto.dH.toFixed(6)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[var(--text-dim)]">H: </span>
+                            <span className="text-[var(--text-main)]">{data.omnikernel.eveto.H.toFixed(6)}</span>
+                          </div>
+                          <div className="col-span-2">
+                            <span className="text-[var(--text-dim)]">Penalizaciones: </span>
+                            <span className="text-[var(--accent-yellow)]">
+                              {data.omnikernel.eveto.pen.length > 0 ? data.omnikernel.eveto.pen.join(', ') : '—'}
+                            </span>
+                          </div>
+                          <div className="col-span-2">
+                            <span className="text-[var(--text-dim)]">Bonificaciones: </span>
+                            <span className="text-[var(--accent-green)]">
+                              {data.omnikernel.eveto.bon.length > 0 ? data.omnikernel.eveto.bon.join(', ') : '—'}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="text-[10px] font-mono text-[var(--text-dim)] pt-1 border-t border-[var(--border)]">
+                          SILENCIO &gt; FALSA ALARMA &gt; FALSO NEGATIVO
+                        </div>
+                      </div>
+
+                      <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">
+                        <div className="flex items-center justify-between text-xs font-semibold">
+                          <span>G_ext — Componentes Geomagnéticos</span>
+                          <span className="font-mono text-[10px] text-[var(--text-dim)]">{data.omnikernel.gext.fuente}</span>
+                        </div>
+                        {[
+                          {
+                            label: 'Kp (NOAA)',
+                            raw: data.omnikernel.gext.Kp !== null ? `${data.omnikernel.gext.Kp}` : null,
+                            norm: data.omnikernel.gext.Kp !== null ? Math.min(1, data.omnikernel.gext.Kp / 9) : 0,
+                            color: 'bg-amber-500'
+                          },
+                          {
+                            label: 'Dst (nT)',
+                            raw: data.omnikernel.gext.Dst !== null ? `${data.omnikernel.gext.Dst} nT` : null,
+                            norm: data.omnikernel.gext.Dst !== null ? Math.min(1, Math.abs(data.omnikernel.gext.Dst) / 150) : 0,
+                            color: 'bg-rose-500'
+                          },
+                          {
+                            label: 'P_sw (nPa)',
+                            raw: data.omnikernel.gext.P_sw !== null ? `${data.omnikernel.gext.P_sw}` : null,
+                            norm: data.omnikernel.gext.P_sw !== null ? Math.min(1, data.omnikernel.gext.P_sw / 25) : 0,
+                            color: 'bg-blue-500'
+                          }
+                        ].map((comp) => (
+                          <div key={comp.label} className="space-y-1">
+                            <div className="flex justify-between text-[11px] font-mono">
+                              <span className="text-[var(--text-dim)]">{comp.label}</span>
+                              <span className="text-[var(--text-main)]">
+                                {comp.raw ?? 'Sin desglose'} ({comp.norm.toFixed(3)})
+                              </span>
+                            </div>
+                            <div className="h-1.5 bg-[var(--bg)] rounded overflow-hidden border border-[var(--border)]">
+                              <div
+                                className={`h-full ${comp.color} rounded transition-all`}
+                                style={{ width: `${Math.round(comp.norm * 100)}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {metricsTab === 'serie7d' && data?.omnikernel && (
+                    <div className="space-y-3">
+                      <Serie7dChart serie={data.omnikernel.serie_7d} />
+                      <div className="border border-[var(--border)] rounded-lg overflow-hidden">
+                        <table className="w-full text-[11px] font-mono tabular-nums border-collapse">
+                          <thead className="bg-[var(--panel-muted)] text-[var(--text-dim)] border-b border-[var(--border)]">
+                            <tr>
+                              <th className="px-2.5 py-1.5 text-left">Fecha</th>
+                              <th className="px-2.5 py-1.5 text-right">VFT</th>
+                              <th className="px-2.5 py-1.5 text-right">b-val</th>
+                              <th className="px-2.5 py-1.5 text-right">ICG</th>
+                              <th className="px-2.5 py-1.5 text-right">n</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {data.omnikernel.serie_7d.map((row) => (
+                              <tr key={row.date} className="border-b border-[var(--border)] last:border-b-0">
+                                <td className="px-2.5 py-1.5">{row.date}</td>
+                                <td className="px-2.5 py-1.5 text-right">{row.vft.toFixed(4)}</td>
+                                <td className="px-2.5 py-1.5 text-right">{row.b.toFixed(4)}</td>
+                                <td className="px-2.5 py-1.5 text-right">{row.ICG.toFixed(4)}</td>
+                                <td className="px-2.5 py-1.5 text-right">{row.n}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {metricsTab === 'focal' && (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-2.5">
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[var(--text-main)] truncate">
+                            {tOmni.focalTitle}
+                          </div>
+                          <div className="text-[10px] font-mono text-[var(--text-dim)]">
+                            {OMNIKERNEL_CONFIG.ZONA_FOCAL_LAT}°N, {OMNIKERNEL_CONFIG.ZONA_FOCAL_LON}°W · Radio {OMNIKERNEL_CONFIG.ZONA_FOCAL_RADIO_KM} km
+                          </div>
+                        </div>
+                        <button
+                          onClick={() =>
+                            globeRef.current?.flyTo(
+                              OMNIKERNEL_CONFIG.ZONA_FOCAL_LAT,
+                              OMNIKERNEL_CONFIG.ZONA_FOCAL_LON,
+                              1.95
+                            )
+                          }
+                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-600 dark:text-amber-400 text-[11px] font-semibold whitespace-nowrap hover:bg-amber-500/25 transition-colors"
+                        >
+                          <Crosshair className="w-3.5 h-3.5" />
+                          <span>Centrar</span>
+                        </button>
+                      </div>
+
+                      {data?.omnikernel && data.omnikernel.focal_zonas.length > 0 ? (
+                        <div className="space-y-2">
+                          {data.omnikernel.focal_zonas.slice(0, 6).map((fz, i) => (
+                            <div
+                              key={`${fz.name}-${i}`}
+                              onClick={() => {
+                                if (fz.lat !== undefined && fz.lon !== undefined) {
+                                  globeRef.current?.flyTo(fz.lat, fz.lon, 1.9);
+                                }
+                              }}
+                              className="p-2.5 rounded-lg bg-[var(--panel-muted)] border border-amber-500/30 hover:border-amber-500/60 cursor-pointer transition-colors"
+                            >
+                              <div className="flex justify-between items-center gap-2">
+                                <span className="text-xs font-bold text-amber-600 dark:text-amber-400 truncate">
+                                  {fz.name}
+                                </span>
+                                <span className="font-mono text-xs font-bold text-[var(--text-main)] shrink-0">
+                                  {fz.mag.toFixed(1)} Mw
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-mono text-[var(--text-dim)] mt-1 flex items-center justify-between">
+                                <span>{fz.state} · Ψ={fz.psi} · Score={fz.score}</span>
+                                <span>{fz.dist_km} km</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300">
+                          {tOmni.focalEmpty}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {metricsTab === 'forensic' && (
+                    <div className="space-y-3">
+                      {data?.omnikernel && (
+                        <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3 space-y-1 text-[11px] font-mono">
+                          <div className="flex items-center gap-1.5 text-xs font-sans font-bold text-[var(--text-main)] mb-1.5">
+                            <Lock className="w-3.5 h-3.5 text-blue-500" />
+                            <span>{tOmni.trace}</span>
+                          </div>
+                          <div><span className="text-[var(--text-dim)]">session_id:</span> {data.omnikernel.session_id}</div>
+                          <div className="break-all"><span className="text-[var(--text-dim)]">config_hash:</span> {data.omnikernel.config_hash.slice(0, 36)}...</div>
+                          <div><span className="text-[var(--text-dim)]">timestamp_utc:</span> {data.timestamp_utc}</div>
+                          <div><span className="text-[var(--text-dim)]">source_mode:</span> {data.omnikernel.source_label}</div>
+                          <div><span className="text-[var(--text-dim)]">doi:</span> 10.5281/zenodo.18712553</div>
+                        </div>
+                      )}
+
+                      <div className="bg-[var(--panel-muted)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-main)]">
+                          <Phone className="w-3.5 h-3.5 text-rose-500" />
+                          <span>{tOmni.emergency}</span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono">
+                          <div>América: <strong>911</strong></div>
+                          <div>Europa: <strong>112</strong></div>
+                          <div>Japón: <strong>119</strong></div>
+                          <div>México: <strong>800-713-4147</strong></div>
+                        </div>
+                        <button
+                          onPointerDown={startSosHold}
+                          onPointerUp={stopSosHold}
+                          onPointerLeave={stopSosHold}
+                          onContextMenu={(e) => e.preventDefault()}
+                          className={`w-full py-2.5 px-3 rounded-lg font-bold text-xs text-white transition-colors select-none touch-manipulation ${
+                            isSosHolding
+                              ? 'bg-rose-700 shadow-inner'
+                              : 'bg-rose-600 hover:bg-rose-500 shadow'
+                          }`}
+                        >
+                          {isSosHolding ? '¡SISTEMA EN GUARDIA!' : 'MANTENER PRESIONADO (PRUEBA SOS)'}
+                        </button>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[10px] leading-relaxed text-[var(--text-dim)]">
+                        Este panel unifica cálculo TCDS en vivo (USGS + NOAA + efemérides) y backend Firebase remoto. Es una visualización experimental de apoyo y no sustituye alertas institucionales oficiales.
+                      </div>
+                    </div>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -1587,7 +1991,7 @@ export default function App() {
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
                 transition={{ duration: 0.18 }}
-                className="pointer-events-auto w-full sm:w-[380px] bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl p-3.5 shadow-xl space-y-3"
+                className="pointer-events-auto w-full sm:w-[380px] bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl p-3.5 shadow-xl space-y-3"
               >
                 <div className="flex items-center justify-between border-b border-[var(--border)] pb-2">
                   <span className="text-xs font-semibold text-[var(--text-main)]">Filtros del Mapa</span>
@@ -1682,7 +2086,7 @@ export default function App() {
               animate={{ opacity: 1, x: 0 }}
               exit={{ opacity: 0, x: 24 }}
               transition={{ duration: 0.2 }}
-              className="absolute top-[56px] right-3 bottom-3 z-[990] w-[320px] sm:w-[360px] max-w-[calc(100vw-24px)] bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl shadow-xl flex flex-col overflow-hidden"
+              className="absolute top-[56px] right-3 bottom-3 z-[990] w-[320px] sm:w-[360px] max-w-[calc(100vw-24px)] bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-xl flex flex-col overflow-hidden"
             >
               <div className="px-3.5 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
                 <div className="min-w-0">
@@ -1705,23 +2109,23 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Resumen cuantitativo USGS */}
+              {/* Resumen cuantitativo USGS (tonos LED azul prospectivo) */}
               <div className="grid grid-cols-3 border-b border-[var(--border)] bg-[var(--panel-muted)]/60 text-center shrink-0">
                 <div className="p-2.5 border-r border-[var(--border)]">
                   <div className="text-[10px] text-[var(--text-dim)]">≥ 6.0 Mw</div>
-                  <div className="font-mono tabular-nums text-base font-bold text-[var(--accent-red)]">
+                  <div className="font-mono tabular-nums text-base font-bold text-sky-400">
                     {filteredData.filter((z) => z.mag_max >= 6.0).length}
                   </div>
                 </div>
                 <div className="p-2.5 border-r border-[var(--border)]">
-                  <div className="text-[10px] text-[var(--text-dim)]">Críticos TCDS</div>
-                  <div className="font-mono tabular-nums text-base font-bold text-[var(--accent-yellow)]">
-                    {filteredData.filter((z) => evaluateProspectiveRisk(z).isThresholdMet).length}
+                  <div className="text-[10px] text-[var(--text-dim)]">Cuadrantes LED</div>
+                  <div className="font-mono tabular-nums text-base font-bold text-blue-500">
+                    {prospectiveQuadrants.length}
                   </div>
                 </div>
                 <div className="p-2.5">
                   <div className="text-[10px] text-[var(--text-dim)]">Avances (Δ)</div>
-                  <div className="font-mono tabular-nums text-base font-bold text-blue-500">
+                  <div className="font-mono tabular-nums text-base font-bold text-blue-400">
                     {prospectiveLog.length}
                   </div>
                 </div>
@@ -1732,37 +2136,24 @@ export default function App() {
                 const info = evaluateProspectiveRisk(selectedZone);
                 const delta = zoneDeltas[selectedZone.nombre];
                 return (
-                  <div className="p-3 border-b border-[var(--border)] bg-[var(--panel-muted)] shrink-0 space-y-2">
+                  <div className={`p-3 border-b border-[var(--border)] bg-[var(--panel-muted)] shrink-0 space-y-2 ${info.inWindow ? '' : 'opacity-65'}`}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="text-[10px] font-medium text-[var(--text-dim)]">Zona en seguimiento</div>
+                        <div className="text-[10px] font-medium text-[var(--text-dim)] flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+                          <span>Cuadrante en seguimiento</span>
+                        </div>
                         <div className="text-xs font-bold text-[var(--text-main)] truncate">
                           {selectedZone.nombre}
                         </div>
                       </div>
-                      <span
-                        className={`text-[10px] font-semibold font-mono tabular-nums shrink-0 ${
-                          info.tier >= 3
-                            ? 'text-[var(--accent-red)]'
-                            : info.tier === 2
-                            ? 'text-[var(--accent-yellow)]'
-                            : 'text-[var(--accent-green)]'
-                        }`}
-                      >
+                      <span className="text-[10px] font-semibold font-mono tabular-nums shrink-0 text-blue-500">
                         TCDS {selectedZone.score_tcds.toFixed(1)}
                       </span>
                     </div>
 
-                    <div
-                      className={`text-[11px] font-semibold ${
-                        info.tier >= 3
-                          ? 'text-[var(--accent-red)]'
-                          : info.tier === 2
-                          ? 'text-[var(--accent-yellow)]'
-                          : 'text-[var(--accent-green)]'
-                      }`}
-                    >
-                      {info.riskLevel}
+                    <div className="text-[11px] font-semibold text-sky-500">
+                      {info.riskLevel} {!info.inWindow && '· Registro pasado (>24h)'}
                     </div>
 
                     <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums pt-1">
@@ -1841,8 +2232,9 @@ export default function App() {
                         className="px-3.5 py-2.5 border-b border-[var(--border)] text-xs space-y-1"
                       >
                         <div className="flex justify-between items-start gap-2">
-                          <span className="font-semibold text-[var(--text-main)] leading-snug">
-                            {entry.nombre}
+                          <span className="font-semibold text-[var(--text-main)] leading-snug flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-full bg-blue-500 shrink-0" />
+                            <span>{entry.nombre}</span>
                           </span>
                           <span className="font-mono tabular-nums text-[10px] text-[var(--text-dim)] shrink-0">
                             {new Date(entry.timestamp).toLocaleTimeString([], {
@@ -1851,15 +2243,7 @@ export default function App() {
                             })}
                           </span>
                         </div>
-                        <div
-                          className={`text-[11px] font-semibold ${
-                            entry.tier >= 3
-                              ? 'text-[var(--accent-red)]'
-                              : entry.tier === 2
-                              ? 'text-[var(--accent-yellow)]'
-                              : 'text-[var(--accent-green)]'
-                          }`}
-                        >
+                        <div className="text-[11px] font-semibold text-sky-500">
                           {entry.riskLevel}
                         </div>
                         <div className="text-[11px] text-[var(--text-dim)] flex items-center justify-between gap-2">
@@ -1897,42 +2281,47 @@ export default function App() {
                     return list.map((zone, idx) => {
                       const info = evaluateProspectiveRisk(zone);
                       const delta = zoneDeltas[zone.nombre];
+                      const qlat = zone.lat !== undefined ? Math.round(zone.lat / 5) * 5 : null;
+                      const qlng = zone.lng !== undefined ? Math.round(zone.lng / 5) * 5 : null;
                       return (
                         <div
                           key={`${zone.nombre}-${idx}`}
                           onClick={() => handleSelectZone(zone)}
-                          className="px-3.5 py-2.5 border-b border-[var(--border)] hover:bg-[var(--panel-muted)] cursor-pointer transition-colors space-y-1"
+                          className={`px-3.5 py-2.5 border-b border-[var(--border)] hover:bg-[var(--panel-muted)] cursor-pointer transition-colors space-y-1 ${
+                            info.inWindow ? '' : 'opacity-55'
+                          }`}
                         >
                           <div className="flex justify-between items-start gap-2">
-                            <span className="font-semibold text-xs text-[var(--text-main)] leading-snug">
-                              {zone.nombre}
+                            <span className="font-semibold text-xs text-[var(--text-main)] leading-snug flex items-center gap-1.5">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  !info.inWindow
+                                    ? 'bg-slate-400'
+                                    : info.isMag6Plus
+                                    ? 'bg-cyan-400'
+                                    : info.tier >= 3
+                                    ? 'bg-blue-600'
+                                    : 'bg-sky-400'
+                                }`}
+                              />
+                              <span>{zone.nombre}</span>
                             </span>
-                            <span
-                              className={`font-mono tabular-nums text-xs font-bold shrink-0 ${
-                                info.isMag6Plus
-                                  ? 'text-[var(--accent-red)]'
-                                  : info.tier >= 3
-                                  ? 'text-[var(--accent-yellow)]'
-                                  : 'text-[var(--text-main)]'
-                              }`}
-                            >
+                            <span className="font-mono tabular-nums text-xs font-bold shrink-0 text-blue-500">
                               {zone.mag_max.toFixed(1)} Mw
                             </span>
                           </div>
-                          <div
-                            className={`text-[11px] font-medium ${
-                              info.tier >= 3
-                                ? 'text-[var(--accent-red)]'
-                                : info.tier === 2
-                                ? 'text-[var(--accent-yellow)]'
-                                : 'text-[var(--accent-green)]'
-                            }`}
-                          >
-                            {info.riskLevel}
+                          <div className="text-[11px] font-medium text-sky-500 flex items-center justify-between gap-2">
+                            <span>{info.riskLevel}</span>
+                            {qlat !== null && qlng !== null && (
+                              <span className="font-mono text-[10px] text-[var(--text-dim)]">
+                                Q({qlat}°, {qlng}°)
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums flex items-center justify-between gap-2">
                             <span>
                               {info.ventana} · {formatEnergy(info.energyJoules)}
+                              {!info.inWindow ? ' · >24h' : ''}
                             </span>
                             <span>
                               {delta && delta.deltaEventos > 0 ? `+${delta.deltaEventos} ev · ` : ''}
@@ -1949,29 +2338,40 @@ export default function App() {
           )}
         </AnimatePresence>
 
-        {/* --- CONTROLES DE ZOOM DEL MAPA (Abajo a la derecha) --- */}
+        {/* --- CONTROLES DEL GLOBO 3D (Abajo a la derecha) --- */}
         <div
-          className={`absolute bottom-3 z-[1000] flex flex-col gap-1.5 bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl p-1 shadow-lg transition-all duration-200 ${
+          className={`absolute bottom-3 z-[1000] flex flex-col gap-1.5 bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl p-1 shadow-lg transition-all duration-200 ${
             isProspectiveOpen ? 'right-[384px] hidden sm:flex' : 'right-3'
           }`}
         >
           <button
-            onClick={() => mapRef.current?.zoomIn()}
+            onClick={() => globeRef.current?.zoomIn()}
             className="p-2 rounded-lg hover:bg-[var(--panel-muted)] text-[var(--text-main)] transition-colors"
-            title="Acercar mapa"
+            title="Acercar globo"
           >
             <Plus className="w-4 h-4" />
           </button>
           <button
-            onClick={() => mapRef.current?.zoomOut()}
+            onClick={() => globeRef.current?.zoomOut()}
             className="p-2 rounded-lg hover:bg-[var(--panel-muted)] text-[var(--text-main)] transition-colors"
-            title="Alejar mapa"
+            title="Alejar globo"
           >
             <Minus className="w-4 h-4" />
           </button>
           <div className="h-px bg-[var(--border)] mx-1" />
           <button
-            onClick={() => mapRef.current?.flyTo([20, 0], 2, { animate: true, duration: 1 })}
+            onClick={() => setAutoRotate((v) => !v)}
+            className={`p-2 rounded-lg transition-colors ${
+              autoRotate
+                ? 'bg-blue-600 text-white'
+                : 'hover:bg-[var(--panel-muted)] text-[var(--text-dim)] hover:text-[var(--text-main)]'
+            }`}
+            title={autoRotate ? 'Detener rotación' : 'Rotación automática'}
+          >
+            <Globe className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => globeRef.current?.resetView()}
             className="p-2 rounded-lg hover:bg-[var(--panel-muted)] text-[var(--text-dim)] hover:text-[var(--text-main)] transition-colors"
             title="Vista global"
           >
@@ -1993,7 +2393,7 @@ export default function App() {
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 16 }}
                   transition={{ duration: 0.2 }}
-                  className="pointer-events-auto w-full mb-2 bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[230px]"
+                  className="pointer-events-auto w-full mb-2 bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[230px]"
                 >
                   <div className="overflow-auto flex-1">
                     <table className="w-full border-collapse text-[13px]">
@@ -2006,42 +2406,50 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredData.map((zone, idx) => (
-                          <tr
-                            key={idx}
-                            onClick={() => handleSelectZone(zone)}
-                            className="border-b border-[var(--border)] hover:bg-[var(--panel-muted)] transition-colors cursor-pointer"
-                          >
-                            <td className="px-3.5 py-2.5 font-semibold text-[var(--text-main)]">
-                              {zone.nombre}
-                              <div className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums font-normal mt-0.5">
-                                M_MAX: {zone.mag_max.toFixed(1)} · {zone.profundidad_media_km} km
-                              </div>
-                            </td>
-                            <td className="px-3.5 py-2.5">
-                              <span
-                                className={`font-medium flex items-center gap-1.5 ${
-                                  zone.estado === 'Crítico'
-                                    ? 'text-[var(--accent-red)]'
-                                    : zone.estado === 'En Observación'
-                                    ? 'text-[var(--accent-yellow)]'
-                                    : 'text-[var(--accent-green)]'
-                                }`}
-                              >
-                                {zone.estado === 'Crítico' && <Activity className="w-3.5 h-3.5" />}
-                                {zone.estado === 'En Observación' && <AlertTriangle className="w-3.5 h-3.5" />}
-                                {zone.estado === 'Normal' && <ShieldCheck className="w-3.5 h-3.5" />}
-                                {zone.estado}
-                              </span>
-                            </td>
-                            <td className="px-3.5 py-2.5 text-center font-mono tabular-nums text-[var(--text-dim)]">
-                              {zone.score_tcds.toFixed(1)}/10
-                            </td>
-                            <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-[var(--text-dim)]">
-                              {zone.n_eventos}
-                            </td>
-                          </tr>
-                        ))}
+                        {filteredData.map((zone, idx) => {
+                          const inWin = isZoneInTemporalWindow(zone, 24);
+                          return (
+                            <tr
+                              key={idx}
+                              onClick={() => handleSelectZone(zone)}
+                              className={`border-b border-[var(--border)] hover:bg-[var(--panel-muted)] transition-colors cursor-pointer ${
+                                inWin ? '' : 'opacity-55'
+                              }`}
+                            >
+                              <td className="px-3.5 py-2.5 font-semibold text-[var(--text-main)]">
+                                {zone.nombre}
+                                <div className="text-[11px] text-[var(--text-dim)] font-mono tabular-nums font-normal mt-0.5">
+                                  M_MAX: {zone.mag_max.toFixed(1)} · {zone.profundidad_media_km} km
+                                  {!inWin ? ' · Pasado (>24h)' : ''}
+                                </div>
+                              </td>
+                              <td className="px-3.5 py-2.5">
+                                <span
+                                  className={`font-medium flex items-center gap-1.5 ${
+                                    !inWin
+                                      ? 'text-[var(--text-dim)]'
+                                      : zone.estado === 'Crítico'
+                                      ? 'text-[var(--accent-red)]'
+                                      : zone.estado === 'En Observación'
+                                      ? 'text-[var(--accent-yellow)]'
+                                      : 'text-[var(--accent-green)]'
+                                  }`}
+                                >
+                                  {zone.estado === 'Crítico' && <Activity className="w-3.5 h-3.5" />}
+                                  {zone.estado === 'En Observación' && <AlertTriangle className="w-3.5 h-3.5" />}
+                                  {zone.estado === 'Normal' && <ShieldCheck className="w-3.5 h-3.5" />}
+                                  {zone.estado}
+                                </span>
+                              </td>
+                              <td className="px-3.5 py-2.5 text-center font-mono tabular-nums text-[var(--text-dim)]">
+                                {zone.score_tcds.toFixed(1)}/10
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-[var(--text-dim)]">
+                                {zone.n_eventos}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -2052,7 +2460,7 @@ export default function App() {
             {/* Botón pestaña de Tabla de Datos */}
             <button
               onClick={() => setIsTableOpen((v) => !v)}
-              className="pointer-events-auto flex items-center gap-2 px-4 py-2 bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl shadow-lg text-xs font-semibold text-[var(--text-main)] hover:bg-[var(--panel-muted)] transition-colors whitespace-nowrap"
+              className="pointer-events-auto flex items-center gap-2 px-4 py-2 bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-lg text-xs font-semibold text-[var(--text-main)] hover:bg-[var(--panel-muted)] transition-colors whitespace-nowrap"
             >
               <Table2 className="w-4 h-4 text-blue-500" />
               <span>Tabla de Datos</span>
@@ -2072,7 +2480,7 @@ export default function App() {
         <div className="md:hidden absolute bottom-3 left-3 z-[1000]">
           <button
             onClick={() => setIsTableOpen((v) => !v)}
-            className="flex items-center gap-1.5 px-3 py-2 bg-[var(--panel)]/95 backdrop-blur-md border border-[var(--border)] rounded-xl shadow-lg text-xs font-semibold text-[var(--text-main)]"
+            className="flex items-center gap-1.5 px-3 py-2 bg-[var(--panel)]/95 border border-[var(--border)] rounded-xl shadow-lg text-xs font-semibold text-[var(--text-main)]"
           >
             <Table2 className="w-4 h-4 text-blue-500" />
             <span>Tabla ({filteredData.length})</span>
@@ -2096,20 +2504,26 @@ export default function App() {
               </div>
               <table className="w-full border-collapse text-xs">
                 <tbody>
-                  {filteredData.map((zone, idx) => (
-                    <tr
-                      key={idx}
-                      onClick={() => {
-                        handleSelectZone(zone);
-                        setIsTableOpen(false);
-                      }}
-                      className="border-b border-[var(--border)]"
-                    >
-                      <td className="p-3 font-semibold">{zone.nombre}</td>
-                      <td className="p-3 font-mono tabular-nums">{zone.mag_max.toFixed(1)} Mw</td>
-                      <td className="p-3 text-right font-mono tabular-nums">{zone.score_tcds.toFixed(1)}/10</td>
-                    </tr>
-                  ))}
+                  {filteredData.map((zone, idx) => {
+                    const inWin = isZoneInTemporalWindow(zone, 24);
+                    return (
+                      <tr
+                        key={idx}
+                        onClick={() => {
+                          handleSelectZone(zone);
+                          setIsTableOpen(false);
+                        }}
+                        className={`border-b border-[var(--border)] ${inWin ? '' : 'opacity-55'}`}
+                      >
+                        <td className="p-3 font-semibold">
+                          {zone.nombre}
+                          {!inWin && <span className="block text-[10px] text-[var(--text-dim)] font-normal">Pasado (&gt;24h)</span>}
+                        </td>
+                        <td className="p-3 font-mono tabular-nums">{zone.mag_max.toFixed(1)} Mw</td>
+                        <td className="p-3 text-right font-mono tabular-nums">{zone.score_tcds.toFixed(1)}/10</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </motion.div>
@@ -2129,7 +2543,7 @@ export default function App() {
             initial={{ opacity: 0, bottom: -100 }}
             animate={{ opacity: 1, bottom: 20 }}
             exit={{ opacity: 0, bottom: -100 }}
-            className="fixed bottom-10 left-1/2 -translate-x-1/2 z-[2000] bg-rose-950/90 backdrop-blur-xl border border-rose-500/50 p-4 rounded-2xl flex items-center gap-4 shadow-[0_20px_50px_rgba(0,0,0,0.5)]"
+            className="fixed bottom-10 left-1/2 -translate-x-1/2 z-[2000] bg-rose-950/95 border border-rose-500/50 p-4 rounded-2xl flex items-center gap-4 shadow-[0_20px_50px_rgba(0,0,0,0.5)]"
           >
             <div className="p-2 bg-rose-500 rounded-lg">
               <AlertTriangle className="w-5 h-5 text-white" />
@@ -2141,7 +2555,7 @@ export default function App() {
             <button
               onClick={() => {
                 setError(null);
-                fetchData();
+                fetchData(sourceMode);
               }}
               className="ml-4 px-4 py-2 bg-rose-500 hover:bg-rose-400 text-white text-xs font-bold rounded-xl transition-colors shadow-lg"
             >
@@ -2158,7 +2572,7 @@ export default function App() {
             initial={{ opacity: 0, y: -40 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -40, scale: 0.95 }}
-            className={`fixed top-16 left-1/2 -translate-x-1/2 z-[3000] w-[92%] max-w-lg border rounded-2xl backdrop-blur-xl overflow-hidden shadow-2xl ${
+            className={`fixed top-16 left-1/2 -translate-x-1/2 z-[3000] w-[92%] max-w-lg border rounded-2xl overflow-hidden shadow-2xl ${
               reportMeta.type === 'critical'
                 ? 'bg-rose-950/95 border-rose-500 shadow-[0_10px_40px_rgba(244,63,94,0.4)]'
                 : 'bg-[var(--panel)] border-[var(--border)] shadow-[0_10px_35px_rgba(0,0,0,0.25)]'
