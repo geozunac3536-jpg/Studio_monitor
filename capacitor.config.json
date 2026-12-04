@@ -1,6 +1,6 @@
 {
   "appId": "com.omnikernel.geosigma",
-  "appName": "GeoSigma",
+  "appName": "GeoΣigma",
   "webDir": "dist",
   "server": {
     "androidScheme": "https"
